@@ -13,6 +13,7 @@ import {
   LayoutGrid,
 } from "lucide-react";
 import { useMenuData } from "../hooks/useMenuData";
+import StaffTablePicker from "./StaffTablePicker";
 import { SLIDER_IMAGES } from "../constants/sliderImages";
 import { T, LANG_OPTS } from "../translations";
 import { fmt } from "../utils/formatters";
@@ -91,6 +92,10 @@ export default function MenuApp({
   lang,
   onChangeLang,
   tableNum: initialTable,
+  staffMode = false, // this device is the café's staff iPad
+  staffPrompt = false, // opened via /?staff=1: ask for the PIN right away
+  onStaffUnlock,
+  onStaffPickTable,
 }) {
   const [langOpen, setLangOpen] = useState(false);
   const langWrapRef = useRef(null);
@@ -107,7 +112,7 @@ export default function MenuApp({
   const [screen, setScreen] = useState("menu"); // "menu" | "success" | "error"
   const [sending, setSending] = useState(false);
   const tableNum = initialTable;
-  const [modal, setModal] = useState(null); // null | "bill" | "note" | "feedback"
+  const [modal, setModal] = useState(staffPrompt ? "staff" : null); // null | "bill" | "note" | "feedback" | "staff"
   const [viewMode, setViewMode] = useState("grid"); // "grid" | "list"
   const [selectedItem, setSelectedItem] = useState(null); // item detail modal
   const [sliderIdx, setSliderIdx] = useState(0);
@@ -232,6 +237,20 @@ export default function MenuApp({
   };
 
   const reset = () => setScreen("menu");
+
+  // A new table means a new customer: drop whatever the previous one left.
+  const clearOrder = () => {
+    setCart({});
+    setCartAddons({});
+    setNote("");
+    setDrawerOpen(false);
+  };
+
+  const pickStaffTable = (n) => {
+    if (n !== tableNum) clearOrder();
+    onStaffPickTable?.(n);
+    setModal(null);
+  };
 
   // Slider auto-advance (skipped when the user prefers reduced motion)
   useEffect(() => {
@@ -755,6 +774,15 @@ export default function MenuApp({
         .fb-field-label{font-size:12px;font-weight:700;color:var(--mint);margin-bottom:6px;margin-top:14px;}
         .m-btn-row{display:flex;gap:10px;margin-top:8px;}
 
+        /* STAFF IPAD (table picker). Margins instead of gap so iOS 9/12 lay it out. */
+        .staff-bar{display:flex;justify-content:center;margin:-4px 0 10px;}
+        .staff-btn{background:var(--surface-2);border:1px solid var(--line-strong);color:#fff;border-radius:999px;padding:7px 16px;font-family:var(--f);font-size:13px;font-weight:700;cursor:pointer;}
+        .staff-btn.none{border-color:var(--gold);color:var(--gold);}
+        .staff-err{color:#ff8a8a;font-size:13px;font-weight:600;margin:-6px 0 12px;}
+        .staff-tables{display:flex;flex-wrap:wrap;margin:0 -4px 8px;overflow-y:auto;-webkit-overflow-scrolling:touch;min-height:0;flex:0 1 auto;}
+        .staff-tbl{width:calc(20% - 8px);margin:4px;height:52px;border-radius:12px;background:var(--surface-2);border:1px solid var(--line);color:#fff;font-family:var(--f);font-size:17px;font-weight:800;cursor:pointer;}
+        .staff-tbl.sel{background:linear-gradient(135deg,#40916c,#52b788);border-color:transparent;}
+
         /* OLD BROWSERS (e.g. café iPad 2 on iOS 9 / Safari 9): no flexbox gap and
            no CSS grid. Every current browser supports both, so they skip these. */
         @supports not (gap:1px){
@@ -881,6 +909,18 @@ export default function MenuApp({
               )}
             </div>
           </div>
+
+          {staffMode && (
+            <div className="staff-bar">
+              <button
+                type="button"
+                className={`staff-btn${tableNum ? "" : " none"}`}
+                onClick={() => setModal("staff")}
+              >
+                {tableNum ? `${t.tableLabel} ${tableNum}` : t.chooseTable}
+              </button>
+            </div>
+          )}
 
           {tableNum && (
             <div className="svc-bar">
@@ -1254,6 +1294,16 @@ export default function MenuApp({
           >
             <div className="m-sheet" onClick={(e) => e.stopPropagation()}>
               <div className="m-handle" />
+
+              {modal === "staff" && (
+                <StaffTablePicker
+                  t={t}
+                  currentTable={tableNum}
+                  unlocked={staffMode}
+                  onUnlock={() => onStaffUnlock?.()}
+                  onPick={pickStaffTable}
+                />
+              )}
 
               {modal === "bill" &&
                 (modalDone ? (
