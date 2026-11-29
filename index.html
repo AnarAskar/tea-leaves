@@ -44,10 +44,29 @@
         ]
       }
     </script>
+    <script>
+      // Old Safari (iOS < 15.4, e.g. the café iPad on iOS 12) has no `dvh`
+      // and makes 100vh taller than the visible screen, which pushes the
+      // "View order" bar off the bottom. Expose the real visible height as
+      // --app-h; the CSS uses it between the 100vh and 100dvh fallbacks.
+      // Plain ES5 on purpose: this inline script isn't transpiled.
+      (function () {
+        if (window.CSS && CSS.supports && CSS.supports("height", "100dvh")) return;
+        var root = document.documentElement;
+        function setAppHeight() {
+          root.style.setProperty("--app-h", root.clientHeight + "px");
+        }
+        setAppHeight();
+        window.addEventListener("resize", setAppHeight);
+        window.addEventListener("orientationchange", function () {
+          setTimeout(setAppHeight, 300);
+        });
+      })();
+    </script>
     <style>
       *{margin:0;padding:0;box-sizing:border-box}
       html{color-scheme:dark}
-      html,body{background:#112619;min-height:100vh;min-height:100dvh}
+      html,body{background:#112619;min-height:100vh;min-height:var(--app-h,100vh);min-height:100dvh}
       @media (prefers-color-scheme:dark){html,body{background:#112619}}
       @keyframes shimmer{0%{background-position:-200% 0}100%{background-position:200% 0}}
       .skel-header{height:64px;flex-shrink:0;background:linear-gradient(90deg,#16301f 25%,#21402f 50%,#16301f 75%);background-size:200% 100%;animation:shimmer 1.4s infinite;}
@@ -60,7 +79,7 @@
       .skel-line{height:12px;border-radius:6px;background:linear-gradient(90deg,#16301f 25%,#21402f 50%,#16301f 75%);background-size:200% 100%;animation:shimmer 1.4s infinite;}
       .skel-line-lg{width:75%;}
       .skel-line-sm{width:45%;}
-      .app{width:100%;max-width:430px;min-height:100vh;min-height:100dvh;background:linear-gradient(180deg,#1b3a2d 0%,#16301f 55%,#112619 100%);display:flex;flex-direction:column;margin:0 auto;overflow:hidden;}
+      .app{width:100%;max-width:430px;min-height:100vh;min-height:var(--app-h,100vh);min-height:100dvh;background:linear-gradient(180deg,#1b3a2d 0%,#16301f 55%,#112619 100%);display:flex;flex-direction:column;margin:0 auto;overflow:hidden;}
     </style>
   </head>
   <body>

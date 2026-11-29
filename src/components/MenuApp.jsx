@@ -501,7 +501,7 @@ export default function MenuApp({
           --sh-card:0 2px 10px rgba(0,0,0,.22);--sh-pop:0 18px 50px rgba(0,0,0,.55);--glow:0 8px 26px rgba(64,145,108,.42);
           --ease:cubic-bezier(.22,1,.36,1);
         }
-        body{background:var(--bg);font-family:var(--f);min-height:100vh;min-height:100dvh;-webkit-font-smoothing:antialiased;}
+        body{background:var(--bg);font-family:var(--f);min-height:100vh;min-height:var(--app-h,100vh);min-height:100dvh;-webkit-font-smoothing:antialiased;}
         /* Declare a native dark theme so force-dark browsers (Samsung Internet)
            detect we already handle dark mode and don't re-tint the page. */
         @media (prefers-color-scheme:dark){
@@ -515,7 +515,7 @@ export default function MenuApp({
         @media (prefers-reduced-motion:reduce){
           *,*::before,*::after{animation-duration:.001ms !important;animation-iteration-count:1 !important;transition-duration:.001ms !important;scroll-behavior:auto !important;}
         }
-        .app{width:100%;max-width:430px;min-height:100vh;min-height:100dvh;height:100vh;height:100dvh;background:linear-gradient(180deg,#1b3a2d 0%,#16301f 55%,#112619 100%);color:var(--text);direction:${isRTL ? "rtl" : "ltr"};display:flex;flex-direction:column;position:relative;overflow:hidden;margin:0 auto;}
+        .app{width:100%;max-width:430px;min-height:100vh;min-height:var(--app-h,100vh);min-height:100dvh;height:100vh;height:var(--app-h,100vh);height:100dvh;background:linear-gradient(180deg,#1b3a2d 0%,#16301f 55%,#112619 100%);color:var(--text);direction:${isRTL ? "rtl" : "ltr"};display:flex;flex-direction:column;position:relative;overflow:hidden;margin:0 auto;}
         .hdr{background:linear-gradient(180deg,rgba(20,39,28,.94),rgba(20,39,28,.74));backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);padding:14px 16px 0;flex-shrink:0;border-bottom:1px solid var(--line);z-index:10;}
         .hdr-top{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:8px;margin-bottom:13px;}
         .hdr-title{font-size:19px;font-weight:800;letter-spacing:.01em;color:#fff;text-align:center;justify-self:center;white-space:nowrap;}

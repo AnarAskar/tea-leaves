@@ -5,7 +5,7 @@ const SPLASH_CSS = `
   *,*::before,*::after { box-sizing:border-box; margin:0; padding:0; }
   body { margin:0; background:#000; font-family:'Plus Jakarta Sans',sans-serif; }
   @media (prefers-color-scheme:dark){ body { background:#000; } }
-  .sp-root { position:relative; width:100%; max-width:430px; height:100vh; height:100dvh; margin:0 auto; overflow:hidden; display:flex; flex-direction:column; align-items:center; justify-content:flex-end; }
+  .sp-root { position:relative; width:100%; max-width:430px; height:100vh; height:var(--app-h,100vh); height:100dvh; margin:0 auto; overflow:hidden; display:flex; flex-direction:column; align-items:center; justify-content:flex-end; }
   .sp-video { position:absolute; top:0; right:0; bottom:0; left:0; width:100%; height:100%; object-fit:cover; z-index:0; }
   .sp-overlay { position:absolute; top:0; right:0; bottom:0; left:0; z-index:1; background:linear-gradient(to bottom, rgba(0,0,0,0.05) 0%, rgba(0,0,0,0.05) 30%, rgba(0,0,0,0.62) 65%, rgba(0,0,0,0.90) 100%); }
   .sp-content { position:relative; z-index:2; width:100%; padding:0 24px 44px; padding-bottom:calc(44px + env(safe-area-inset-bottom,0px)); display:flex; flex-direction:column; align-items:center; }
