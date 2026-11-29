@@ -34,10 +34,10 @@ function readRequest(req) {
 }
 
 function apiDevPlugin(path, handler) {
-  return {
-    name: `api-dev-${path}`,
-    configureServer(server) {
-      server.middlewares.use(path, async (req, res, next) => {
+  // Same middleware for `vite` (dev) and `vite preview` (built app), so the
+  // legacy build can be tested on the iPad with working /api routes.
+  const attach = (server) => {
+      server.middlewares.use(path, async (req, res) => {
         try {
           const { body, headers } = await readRequest(req);
           const result = await handler({
@@ -62,7 +62,11 @@ function apiDevPlugin(path, handler) {
           res.end(JSON.stringify({ error: message }));
         }
       });
-    },
+  };
+  return {
+    name: `api-dev-${path}`,
+    configureServer: attach,
+    configurePreviewServer: attach,
   };
 }
 
@@ -73,6 +77,7 @@ export default defineConfig(({ mode }) => {
     // Dev server only (ignored by `vite build`): listen on all interfaces so
     // the Windows browser can reach it when running inside WSL2.
     server: { host: true },
+    preview: { host: true },
     // Terser only minifies the legacy bundle. Stop it from turning methods
     // back into arrow functions, which Safari 9 can't parse.
     build: { terserOptions: { compress: { arrows: false } } },
