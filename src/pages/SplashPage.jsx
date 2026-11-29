@@ -11,6 +11,8 @@ export default function SplashPage() {
   const handlePickLang = (lang) => {
     const p = new URLSearchParams({ lang });
     if (token) p.set("t", token);
+    // Staff iPad activation link (/?staff=1) — the menu asks for the PIN.
+    if (searchParams.get("staff") === "1") p.set("staff", "1");
     navigate(`/menu?${p.toString()}`);
   };
 
