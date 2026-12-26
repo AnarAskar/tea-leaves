@@ -40,8 +40,15 @@ function isCategoryAvailable(cat) {
   const now = new Date();
   const cur = now.getHours() * 60 + now.getMinutes();
   const toMin = (t) => { const [h, m] = t.split(":").map(Number); return h * 60 + m; };
-  if (available_from && available_until)
-    return cur >= toMin(available_from) && cur < toMin(available_until);
+  if (available_from && available_until) {
+    const from = toMin(available_from);
+    const until = toMin(available_until);
+    if (from === until) return true; // same start and end = all day
+    // A window like 18:00–02:00 runs past midnight.
+    return from < until
+      ? cur >= from && cur < until
+      : cur >= from || cur < until;
+  }
   if (available_from) return cur >= toMin(available_from);
   return cur < toMin(available_until);
 }
