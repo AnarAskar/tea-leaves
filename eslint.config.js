@@ -28,7 +28,7 @@ export default defineConfig([
   },
   {
     // Server-side code (API handlers, dev middleware) runs in Node.
-    files: ['api/**/*.js', 'functions/**/*.js', 'shared/**/*.js', 'vite.config.js'],
+    files: ['api/**/*.js', 'functions/**/*.js', 'shared/**/*.js', 'scripts/test-mode/**/*.js', 'vite.config.js', 'vite.test.config.js'],
     languageOptions: {
       globals: globals.node,
     },
