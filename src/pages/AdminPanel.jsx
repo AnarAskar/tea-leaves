@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   DndContext,
@@ -22,6 +22,9 @@ import { ADMIN_PATH, BASE_URL, NUM_TABLES } from "../constants/config";
 import { supabase } from "../utils/supabaseClient";
 import { genTableToken } from "../utils/tableToken";
 import { useAuth } from "../contexts/AuthContext";
+import AdminEditor from "../components/AdminEditor";
+import PriceEditor from "../components/PriceEditor";
+import VisibilityToggle from "../components/VisibilityToggle";
 import { uploadCategoryImage } from "../utils/uploadCategoryImage";
 import { uploadMenuImage } from "../utils/uploadMenuImage";
 import { translateText } from "../utils/translate";
@@ -35,6 +38,34 @@ const TAG_OPTIONS = [
   { value: "vegan", label: "Vegan" },
   { value: "new", label: "New" },
 ];
+
+const EMPTY_ADDON = { name_en: "", name_ar: "", name_ku: "", price: "" };
+
+const blankItemForm = (categoryId = "") => ({
+  category_id: categoryId,
+  name_en: "",
+  name_ar: "",
+  name_ku: "",
+  ing_en: "",
+  ing_ar: "",
+  ing_ku: "",
+  price: "",
+  photo_url: "",
+  tags: [],
+  is_available: true,
+  addons: [],
+});
+
+const blankCategoryForm = () => ({
+  id: "",
+  image_url: "",
+  label_en: "",
+  label_ar: "",
+  label_ku: "",
+  hours_enabled: false,
+  available_from: "",
+  available_until: "",
+});
 
 function AdminLoading() {
   return (
@@ -95,7 +126,16 @@ function OrderBar({ onUndo, onDiscard, onSave }) {
 }
 
 // A single reorderable row: drag handle + up/down arrows + content.
-function SortableRow({ id, index, count, onMoveUp, onMoveDown, children }) {
+function SortableRow({
+  id,
+  index,
+  count,
+  onMoveUp,
+  onMoveDown,
+  highlighted,
+  dimmed,
+  children,
+}) {
   const {
     attributes,
     listeners,
@@ -115,7 +155,7 @@ function SortableRow({ id, index, count, onMoveUp, onMoveDown, children }) {
     <div
       ref={setNodeRef}
       style={style}
-      className={`admin-sort-row${isDragging ? " dragging" : ""}`}
+      className={`admin-sort-row${isDragging ? " dragging" : ""}${highlighted ? " highlighted" : ""}${dimmed ? " dimmed" : ""}`}
     >
       <div className="admin-sort-controls">
         <button
@@ -284,36 +324,25 @@ export default function AdminPanel() {
   };
 
   const [editingItem, setEditingItem] = useState(null);
-  const [itemForm, setItemForm] = useState({
-    category_id: "",
-    name_en: "",
-    name_ar: "",
-    name_ku: "",
-    ing_en: "",
-    ing_ar: "",
-    ing_ku: "",
-    price: "",
-    photo_url: "",
-    tags: [],
-    is_available: true,
-    addons: [],
-  });
-  const [addonDraft, setAddonDraft] = useState({ name_en: "", name_ar: "", name_ku: "", price: "" });
+  const [itemForm, setItemForm] = useState(() => blankItemForm());
+  const [addonDraft, setAddonDraft] = useState(EMPTY_ADDON);
 
   const [editingCategory, setEditingCategory] = useState(null);
-  const [categoryForm, setCategoryForm] = useState({
-    id: "",
-    image_url: "",
-    label_en: "",
-    label_ar: "",
-    label_ku: "",
-    sort_order: 0,
-    hours_enabled: false,
-    available_from: "",
-    available_until: "",
-  });
+  const [categoryForm, setCategoryForm] = useState(blankCategoryForm);
+  // Which pop-up form is open: null, "item" or "category".
+  const [editor, setEditor] = useState(null);
+  // The open form as it was when opened, to detect unsaved changes.
+  const [formSnapshot, setFormSnapshot] = useState("");
+  // Row to highlight briefly after saving, e.g. "item-12".
+  const [flashRow, setFlashRow] = useState(null);
   const [imageUploading, setImageUploading] = useState(false);
   const [itemImageUploading, setItemImageUploading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  // Blocks a second submit before React has re-rendered the disabled button.
+  const savingRef = useRef(false);
+  // Bumped whenever a pop-up form opens or closes, so a slow upload or
+  // translation can tell that the form it started from is gone.
+  const formSession = useRef(0);
 
   const showSuccess = (msg) => {
     setSuccess(msg);
@@ -334,14 +363,17 @@ export default function AdminPanel() {
     }
     setError(null);
     setTranslating(keyId);
+    const session = formSession.current;
     try {
       const out = await translateText(
         String(form[`${prefix}_${srcLang}`]).trim(),
         srcLang,
         target,
       );
+      if (session !== formSession.current) return;
       setForm((prev) => ({ ...prev, [`${prefix}_${target}`]: out }));
     } catch (err) {
+      if (session !== formSession.current) return;
       setError(err?.message || "Translation failed.");
     } finally {
       setTranslating("");
@@ -374,6 +406,12 @@ export default function AdminPanel() {
     return () => clearTimeout(t);
   }, [success]);
 
+  useEffect(() => {
+    if (!flashRow) return;
+    const t = setTimeout(() => setFlashRow(null), 2500);
+    return () => clearTimeout(t);
+  }, [flashRow]);
+
   const fetchData = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -395,14 +433,6 @@ export default function AdminPanel() {
       // Fresh data replaces any in-progress reorder drafts.
       setCatUndo([]);
       setItemUndo([]);
-      // Default the new-item form's category to the first one, without
-      // depending on form state (which would refetch the whole menu on edits).
-      const firstCat = catRes.data?.[0]?.id;
-      if (firstCat) {
-        setItemForm((prev) =>
-          prev.category_id ? prev : { ...prev, category_id: firstCat },
-        );
-      }
     } catch (err) {
       console.error("Fetch error:", err);
       setError("Failed to load menu data.");
@@ -553,45 +583,88 @@ export default function AdminPanel() {
     }
   };
 
-  // Warn before leaving/refreshing with unsaved order changes.
+  const editorDirty =
+    editor === "item"
+      ? JSON.stringify(itemForm) !== formSnapshot ||
+        Object.values(addonDraft).some((v) => v.trim()) ||
+        itemImageUploading
+      : editor === "category"
+        ? JSON.stringify(categoryForm) !== formSnapshot || imageUploading
+        : false;
+
+  // Warn before leaving/refreshing with unsaved changes.
   useEffect(() => {
-    if (!catDirty && !itemDirty) return;
+    if (!catDirty && !itemDirty && !editorDirty) return;
     const handler = (e) => {
       e.preventDefault();
       e.returnValue = "";
     };
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
-  }, [catDirty, itemDirty]);
+  }, [catDirty, itemDirty, editorDirty]);
+
+  // While a form is open there is an extra history entry, so the phone's Back
+  // button closes the form instead of leaving the admin panel.
+  const pushEditorHistory = () =>
+    window.history.pushState({ ...window.history.state, adminEditor: true }, "");
+
+  const openEditor = (type, form) => {
+    formSession.current += 1;
+    setFormSnapshot(JSON.stringify(form));
+    setError(null);
+    setSuccess(null);
+    setFlashRow(null);
+    setEditor(type);
+    pushEditorHistory();
+  };
+
+  const closeEditor = () => {
+    formSession.current += 1;
+    setEditor(null);
+    setEditingItem(null);
+    setEditingCategory(null);
+    setImageUploading(false);
+    setItemImageUploading(false);
+    setError(null);
+    if (window.history.state?.adminEditor) window.history.back();
+  };
+
+  // Close at the user's request. Returns false if the form stays open.
+  const requestCloseEditor = () => {
+    if (savingRef.current) return false;
+    if (editorDirty && !window.confirm("Close without saving your changes?")) {
+      return false;
+    }
+    closeEditor();
+    return true;
+  };
+
+  useEffect(() => {
+    if (!editor) return;
+    const onBack = () => {
+      if (window.history.state?.adminEditor) return;
+      if (!requestCloseEditor()) pushEditorHistory();
+    };
+    window.addEventListener("popstate", onBack);
+    return () => window.removeEventListener("popstate", onBack);
+  });
 
   const handleLogout = async () => {
     await signOut();
     navigate(`/${ADMIN_PATH}/login`);
   };
 
-  const resetItemForm = () => {
-    setItemForm({
-      category_id: categories[0]?.id || "",
-      name_en: "",
-      name_ar: "",
-      name_ku: "",
-      ing_en: "",
-      ing_ar: "",
-      ing_ku: "",
-      price: "",
-      photo_url: "",
-      tags: [],
-      is_available: true,
-      addons: [],
-    });
-    setAddonDraft({ name_en: "", name_ar: "", name_ku: "", price: "" });
+  const handleAddItem = () => {
+    const form = blankItemForm(categories[0]?.id);
     setEditingItem(null);
-    setError(null);
+    setItemForm(form);
+    setAddonDraft(EMPTY_ADDON);
+    openEditor("item", form);
   };
 
   const handleEditItem = (item) => {
     setEditingItem(item);
-    setItemForm({
+    const form = {
       category_id: item.category_id,
       name_en: item.name_en,
       name_ar: item.name_ar,
@@ -604,13 +677,15 @@ export default function AdminPanel() {
       tags: item.tags || [],
       is_available: item.is_available,
       addons: item.addons || [],
-    });
-    setAddonDraft({ name_en: "", name_ar: "", name_ku: "", price: "" });
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    };
+    setItemForm(form);
+    setAddonDraft(EMPTY_ADDON);
+    openEditor("item", form);
   };
 
   const handleSubmitItem = async (e) => {
     e.preventDefault();
+    if (savingRef.current || itemImageUploading) return;
     setError(null);
     if (!itemForm.name_en.trim() || !itemForm.price || !itemForm.category_id) {
       setError("English name, price, and category are required.");
@@ -630,6 +705,8 @@ export default function AdminPanel() {
       is_available: itemForm.is_available,
       addons: itemForm.addons,
     };
+    savingRef.current = true;
+    setSaving(true);
     try {
       if (editingItem) {
         const { error } = await supabase
@@ -643,12 +720,49 @@ export default function AdminPanel() {
         if (error) throw error;
         showSuccess(`"${itemData.name_en}" added to the menu.`);
       }
-      resetItemForm();
+      closeEditor();
+      if (editingItem) setFlashRow(`item-${editingItem.id}`);
       fetchData();
     } catch (err) {
       console.error("Submit error:", err);
       setError(formatSupabaseError(err));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
+  };
+
+  // Quick change from the list (price, visibility). Updates the row in place
+  // rather than reloading, so the list doesn't move and an unsaved order isn't
+  // lost. Returns whether it was saved.
+  const quickUpdateItem = async (item, changes, message) => {
+    setError(null);
+    try {
+      const { data, error } = await supabase
+        .from("menu_items")
+        .update(changes)
+        .eq("id", item.id)
+        .select("id");
+      if (error) throw error;
+      if (!data?.length) {
+        throw new Error(
+          `"${item.name_en}" was not changed. It may have been deleted. Refresh the page and try again.`,
+        );
+      }
+    } catch (err) {
+      console.error("Quick update error:", err);
+      setSuccess(null);
+      setError(formatSupabaseError(err));
+      return false;
+    }
+    const withChanges = (list) =>
+      list.map((it) => (it.id === item.id ? { ...it, ...changes } : it));
+    setItems(withChanges);
+    // Undoing a reorder restores these copies; keep them current too.
+    setItemUndo((stack) => stack.map(withChanges));
+    setFlashRow(`item-${item.id}`);
+    showSuccess(message);
+    return true;
   };
 
   const handleDeleteItem = async (id, name) => {
@@ -661,20 +775,11 @@ export default function AdminPanel() {
     }
   };
 
-  const resetCategoryForm = () => {
-    setCategoryForm({
-      id: "",
-      image_url: "",
-      label_en: "",
-      label_ar: "",
-      label_ku: "",
-      sort_order: categories.length,
-      hours_enabled: false,
-      available_from: "",
-      available_until: "",
-    });
+  const handleAddCategory = () => {
+    const form = blankCategoryForm();
     setEditingCategory(null);
-    setError(null);
+    setCategoryForm(form);
+    openEditor("category", form);
   };
 
   const getCategoryId = () =>
@@ -694,16 +799,22 @@ export default function AdminPanel() {
       return;
     }
 
+    e.target.value = ""; // lets the same file be picked again
+    const session = formSession.current;
+    const formChanged = () => session !== formSession.current;
     setImageUploading(true);
     setError(null);
     try {
       const url = await uploadCategoryImage(file, categoryId);
+      if (formChanged()) return;
       setCategoryForm((prev) => ({ ...prev, image_url: url }));
     } catch (err) {
+      if (formChanged()) return;
       setError(err instanceof Error ? err.message : "Image upload failed.");
     } finally {
-      setImageUploading(false);
-      e.target.value = "";
+      if (!formChanged()) {
+        setImageUploading(false);
+      }
     }
   };
 
@@ -725,37 +836,44 @@ export default function AdminPanel() {
       return;
     }
 
+    e.target.value = ""; // lets the same file be picked again
+    const session = formSession.current;
+    const formChanged = () => session !== formSession.current;
     setItemImageUploading(true);
     setError(null);
     try {
       const url = await uploadMenuImage(file, folder);
+      if (formChanged()) return;
       setItemForm((prev) => ({ ...prev, photo_url: url }));
     } catch (err) {
+      if (formChanged()) return;
       setError(err instanceof Error ? err.message : "Image upload failed.");
     } finally {
-      setItemImageUploading(false);
-      e.target.value = "";
+      if (!formChanged()) {
+        setItemImageUploading(false);
+      }
     }
   };
 
   const handleEditCategory = (cat) => {
     setEditingCategory(cat);
-    setCategoryForm({
+    const form = {
       id: cat.id,
       image_url: cat.image_url || "",
       label_en: cat.label_en,
       label_ar: cat.label_ar,
       label_ku: cat.label_ku,
-      sort_order: cat.sort_order,
       hours_enabled: !!(cat.available_from || cat.available_until),
       available_from: cat.available_from || "",
       available_until: cat.available_until || "",
-    });
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    };
+    setCategoryForm(form);
+    openEditor("category", form);
   };
 
   const handleSubmitCategory = async (e) => {
     e.preventDefault();
+    if (savingRef.current || imageUploading) return;
     setError(null);
     if (!categoryForm.id.trim() || !categoryForm.label_en.trim()) {
       setError("ID and English label are required.");
@@ -776,6 +894,8 @@ export default function AdminPanel() {
         ? categoryForm.available_until || null
         : null,
     };
+    savingRef.current = true;
+    setSaving(true);
     try {
       if (editingCategory) {
         const { error } = await supabase
@@ -789,11 +909,15 @@ export default function AdminPanel() {
         if (error) throw error;
         showSuccess(`Category "${catData.label_en}" created.`);
       }
-      resetCategoryForm();
+      closeEditor();
+      if (editingCategory) setFlashRow(`category-${editingCategory.id}`);
       fetchData();
     } catch (err) {
       console.error("Category error:", err);
       setError(formatSupabaseError(err));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   };
 
@@ -834,6 +958,30 @@ export default function AdminPanel() {
       </div>
     );
   }
+
+  // Shown inside the pop-up form when one is open, otherwise as a toast.
+  const alerts = (
+    <>
+      {error && (
+        <div className="admin-alert admin-alert-error" role="alert">
+          <span className="admin-alert-text">{error}</span>
+          <button
+            type="button"
+            className="admin-alert-close"
+            onClick={() => setError(null)}
+            aria-label="Dismiss message"
+          >
+            ×
+          </button>
+        </div>
+      )}
+      {success && (
+        <div className="admin-alert admin-alert-success" role="status">
+          <span className="admin-alert-text">{success}</span>
+        </div>
+      )}
+    </>
+  );
 
   const availableCount = items.filter((i) => i.is_available).length;
 
@@ -902,328 +1050,8 @@ export default function AdminPanel() {
           </button>
         </div>
 
-        {error && (
-          <div className="admin-alert admin-alert-error" role="alert">
-            {error}
-          </div>
-        )}
-        {success && (
-          <div className="admin-alert admin-alert-success" role="status">
-            {success}
-          </div>
-        )}
-
         {activeTab === "items" && (
           <>
-            <div className="admin-card">
-              <div className="admin-card-header">
-                <div>
-                  <h2>{editingItem ? "Edit menu item" : "Add menu item"}</h2>
-                  <p>
-                    {editingItem
-                      ? "Update details below and save changes."
-                      : "Fill in the details for a new item."}
-                  </p>
-                </div>
-                {editingItem && (
-                  <button
-                    type="button"
-                    className="admin-btn admin-btn-secondary admin-btn-sm"
-                    onClick={resetItemForm}
-                  >
-                    Cancel edit
-                  </button>
-                )}
-              </div>
-              <div className="admin-card-body">
-                <form className="admin-form-grid" onSubmit={handleSubmitItem}>
-                  <div className="admin-form-section">
-                    <div className="admin-form-section-title">Basic info</div>
-                    <Field label="Category">
-                      <select
-                        className="admin-select"
-                        value={itemForm.category_id}
-                        onChange={(e) =>
-                          setItemForm({ ...itemForm, category_id: e.target.value })
-                        }
-                        required
-                      >
-                        <option value="">Select category</option>
-                        {categories.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.label_en}
-                          </option>
-                        ))}
-                      </select>
-                    </Field>
-                    <div className="admin-field-row admin-field-row-3">
-                      <Field label="Name (English) *">
-                        <div className="admin-field-trans">
-                          <input
-                            className="admin-input"
-                            value={itemForm.name_en}
-                            onChange={(e) =>
-                              setItemForm({ ...itemForm, name_en: e.target.value })
-                            }
-                            required
-                          />
-                          {transBtn(itemForm, setItemForm, "name", "en")}
-                        </div>
-                      </Field>
-                      <Field label="Name (Arabic)">
-                        <div className="admin-field-trans">
-                          <input
-                            className="admin-input"
-                            dir="rtl"
-                            value={itemForm.name_ar}
-                            onChange={(e) =>
-                              setItemForm({ ...itemForm, name_ar: e.target.value })
-                            }
-                          />
-                          {transBtn(itemForm, setItemForm, "name", "ar")}
-                        </div>
-                      </Field>
-                      <Field label="Name (Kurdish)">
-                        <div className="admin-field-trans">
-                          <input
-                            className="admin-input"
-                            dir="rtl"
-                            value={itemForm.name_ku}
-                            onChange={(e) =>
-                              setItemForm({ ...itemForm, name_ku: e.target.value })
-                            }
-                          />
-                          {transBtn(itemForm, setItemForm, "name", "ku")}
-                        </div>
-                      </Field>
-                    </div>
-                  </div>
-
-                  <div className="admin-form-section">
-                    <div className="admin-form-section-title">Ingredients</div>
-                    <div className="admin-field-row admin-field-row-3">
-                      <Field label="English">
-                        <div className="admin-field-trans admin-field-trans-ta">
-                          <textarea
-                            className="admin-textarea"
-                            value={itemForm.ing_en}
-                            onChange={(e) =>
-                              setItemForm({ ...itemForm, ing_en: e.target.value })
-                            }
-                            rows={2}
-                          />
-                          {transBtn(itemForm, setItemForm, "ing", "en")}
-                        </div>
-                      </Field>
-                      <Field label="Arabic">
-                        <div className="admin-field-trans admin-field-trans-ta">
-                          <textarea
-                            className="admin-textarea"
-                            dir="rtl"
-                            value={itemForm.ing_ar}
-                            onChange={(e) =>
-                              setItemForm({ ...itemForm, ing_ar: e.target.value })
-                            }
-                            rows={2}
-                          />
-                          {transBtn(itemForm, setItemForm, "ing", "ar")}
-                        </div>
-                      </Field>
-                      <Field label="Kurdish">
-                        <div className="admin-field-trans admin-field-trans-ta">
-                          <textarea
-                            className="admin-textarea"
-                            dir="rtl"
-                            value={itemForm.ing_ku}
-                            onChange={(e) =>
-                              setItemForm({ ...itemForm, ing_ku: e.target.value })
-                            }
-                            rows={2}
-                          />
-                          {transBtn(itemForm, setItemForm, "ing", "ku")}
-                        </div>
-                      </Field>
-                    </div>
-                  </div>
-
-                  <div className="admin-form-section">
-                    <div className="admin-form-section-title">Pricing & media</div>
-                    <div className="admin-field-row admin-field-row-price">
-                      <Field label="Price (IQD) *">
-                        <input
-                          className="admin-input"
-                          type="text"
-                          inputMode="numeric"
-                          value={itemForm.price}
-                          onChange={(e) =>
-                            setItemForm({ ...itemForm, price: e.target.value.replace(/\D/g, "") })
-                          }
-                          required
-                        />
-                      </Field>
-                      <Field label="Photo URL">
-                        <input
-                          className="admin-input"
-                          type="url"
-                          placeholder="https://... or upload below"
-                          value={itemForm.photo_url}
-                          onChange={(e) =>
-                            setItemForm({ ...itemForm, photo_url: e.target.value })
-                          }
-                        />
-                      </Field>
-                      <div className="admin-upload-zone">
-                        <label className="admin-upload-btn">
-                          {itemImageUploading ? "Uploading…" : "Upload photo"}
-                          <input
-                            type="file"
-                            accept="image/jpeg,image/png,image/webp,image/gif"
-                            onChange={handleItemImageSelect}
-                            disabled={itemImageUploading}
-                          />
-                        </label>
-                        {itemForm.photo_url && (
-                          <img
-                            className="admin-preview-img"
-                            src={itemForm.photo_url}
-                            alt="Preview"
-                          />
-                        )}
-                      </div>
-                    </div>
-                    <Field label="Tags">
-                      <div className="admin-tag-chips">
-                        {TAG_OPTIONS.map((opt) => {
-                          const active = itemForm.tags.includes(opt.value);
-                          return (
-                            <button
-                              type="button"
-                              key={opt.value}
-                              className={`admin-tag-chip admin-tag-chip-${opt.value}${active ? " active" : ""}`}
-                              aria-pressed={active}
-                              onClick={() =>
-                                setItemForm((f) => ({
-                                  ...f,
-                                  tags: active
-                                    ? f.tags.filter((t) => t !== opt.value)
-                                    : [...f.tags, opt.value],
-                                }))
-                              }
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </Field>
-                    <div className="admin-addons-section">
-                      <div className="admin-form-section-title" style={{ marginBottom: 8 }}>Add-ons (single choice)</div>
-                      {itemForm.addons.length > 0 && (
-                        <div className="admin-addons-list">
-                          {itemForm.addons.map((addon, idx) => (
-                            <div key={idx} className="admin-addon-row">
-                              <span className="admin-addon-label">{addon.name_en}</span>
-                              {addon.price > 0 && <span className="admin-addon-price">+{Number(addon.price).toLocaleString()} IQD</span>}
-                              <button
-                                type="button"
-                                className="admin-btn admin-btn-danger admin-btn-sm"
-                                onClick={() =>
-                                  setItemForm((f) => ({ ...f, addons: f.addons.filter((_, i) => i !== idx) }))
-                                }
-                              >
-                                Remove
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                      <div className="admin-addon-draft">
-                        <div className="admin-field-row admin-field-row-2">
-                          <Field label="Name (EN)">
-                            <input
-                              className="admin-input"
-                              placeholder="e.g. Large"
-                              value={addonDraft.name_en}
-                              onChange={(e) => setAddonDraft((d) => ({ ...d, name_en: e.target.value }))}
-                            />
-                          </Field>
-                          <Field label="Price (IQD)">
-                            <input
-                              className="admin-input"
-                              type="text"
-                              inputMode="numeric"
-                              placeholder="0"
-                              value={addonDraft.price}
-                              onChange={(e) => setAddonDraft((d) => ({ ...d, price: e.target.value.replace(/\D/g, "") }))}
-                            />
-                          </Field>
-                        </div>
-                        <div className="admin-field-row admin-field-row-2">
-                          <Field label="Name (AR)">
-                            <input
-                              className="admin-input"
-                              placeholder="اسم"
-                              value={addonDraft.name_ar}
-                              onChange={(e) => setAddonDraft((d) => ({ ...d, name_ar: e.target.value }))}
-                            />
-                          </Field>
-                          <Field label="Name (KU)">
-                            <input
-                              className="admin-input"
-                              placeholder="ناو"
-                              value={addonDraft.name_ku}
-                              onChange={(e) => setAddonDraft((d) => ({ ...d, name_ku: e.target.value }))}
-                            />
-                          </Field>
-                        </div>
-                        <button
-                          type="button"
-                          className="admin-btn admin-btn-secondary admin-btn-sm"
-                          onClick={() => {
-                            if (!addonDraft.name_en.trim()) return;
-                            const newAddon = {
-                              id: addonDraft.name_en.trim().toLowerCase().replace(/\s+/g, "-"),
-                              name_en: addonDraft.name_en.trim(),
-                              name_ar: addonDraft.name_ar.trim(),
-                              name_ku: addonDraft.name_ku.trim(),
-                              price: parseInt(addonDraft.price, 10) || 0,
-                            };
-                            setItemForm((f) => ({ ...f, addons: [...f.addons, newAddon] }));
-                            setAddonDraft({ name_en: "", name_ar: "", name_ku: "", price: "" });
-                          }}
-                        >
-                          + Add option
-                        </button>
-                      </div>
-                    </div>
-                    <label className="admin-checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={itemForm.is_available}
-                        onChange={(e) =>
-                          setItemForm({
-                            ...itemForm,
-                            is_available: e.target.checked,
-                          })
-                        }
-                      />
-                      Visible to customers
-                    </label>
-                  </div>
-
-                  <div className="admin-form-actions">
-                    <button
-                      type="submit"
-                      className="admin-btn admin-btn-primary"
-                      disabled={loading}
-                    >
-                      {editingItem ? "Save changes" : "Add item"}
-                    </button>
-                  </div>
-                </form>
-              </div>
-            </div>
-
             {itemDirty && (
               <OrderBar
                 onUndo={undoItems}
@@ -1235,17 +1063,27 @@ export default function AdminPanel() {
               <div className="admin-card-header">
                 <div>
                   <h2>Menu items by category</h2>
-                  <p>Drag rows or use ▲▼ to reorder items within a category</p>
+                  <p>
+                    Tap a price to change it, or Live/Hidden to show or hide an
+                    item. Drag rows or use ▲▼ to reorder.
+                  </p>
                 </div>
+                <button
+                  type="button"
+                  className="admin-btn admin-btn-primary admin-add-btn"
+                  onClick={handleAddItem}
+                >
+                  + Add item
+                </button>
               </div>
-              {loading ? (
+              {loading && items.length === 0 ? (
                 <div className="admin-empty">
                   <div className="admin-spinner" style={{ margin: "0 auto" }} />
                 </div>
               ) : items.length === 0 ? (
                 <div className="admin-empty">
                   <div className="admin-empty-icon">🫖</div>
-                  <p>No menu items yet. Add your first item above.</p>
+                  <p>No menu items yet. Use “+ Add item” to create the first one.</p>
                 </div>
               ) : (
                 <div className="admin-sort-groups">
@@ -1278,6 +1116,11 @@ export default function AdminPanel() {
                               id={item.id}
                               index={idx}
                               count={catItems.length}
+                              dimmed={!item.is_available}
+                              highlighted={
+                                flashRow === `item-${item.id}` ||
+                                editingItem?.id === item.id
+                              }
                               onMoveUp={() => moveItem(group.id, idx, -1)}
                               onMoveDown={() => moveItem(group.id, idx, 1)}
                             >
@@ -1308,14 +1151,30 @@ export default function AdminPanel() {
                                   </div>
                                 </div>
                                 <div className="admin-sort-side">
-                                  <span className="admin-price">
-                                    {item.price.toLocaleString()} IQD
-                                  </span>
-                                  <span
-                                    className={`admin-badge ${item.is_available ? "admin-badge-live" : "admin-badge-hidden"}`}
-                                  >
-                                    {item.is_available ? "Live" : "Hidden"}
-                                  </span>
+                                  <PriceEditor
+                                    name={item.name_en}
+                                    price={item.price}
+                                    onSave={(price) =>
+                                      quickUpdateItem(
+                                        item,
+                                        { price },
+                                        `${item.name_en}: ${item.price.toLocaleString()} → ${price.toLocaleString()} IQD`,
+                                      )
+                                    }
+                                  />
+                                  <VisibilityToggle
+                                    name={item.name_en}
+                                    visible={item.is_available}
+                                    onSave={(is_available) =>
+                                      quickUpdateItem(
+                                        item,
+                                        { is_available },
+                                        is_available
+                                          ? `${item.name_en} is now live on the menu.`
+                                          : `${item.name_en} is now hidden from customers.`,
+                                      )
+                                    }
+                                  />
                                   <div className="admin-table-actions">
                                     <button
                                       type="button"
@@ -1350,203 +1209,6 @@ export default function AdminPanel() {
 
         {activeTab === "categories" && (
           <>
-            <div className="admin-card">
-              <div className="admin-card-header">
-                <div>
-                  <h2>{editingCategory ? "Edit category" : "Add category"}</h2>
-                  <p>
-                    Categories appear in the navigation bar on the customer menu.
-                  </p>
-                </div>
-                {editingCategory && (
-                  <button
-                    type="button"
-                    className="admin-btn admin-btn-secondary admin-btn-sm"
-                    onClick={resetCategoryForm}
-                  >
-                    Cancel edit
-                  </button>
-                )}
-              </div>
-              <div className="admin-card-body">
-                <form className="admin-form-grid" onSubmit={handleSubmitCategory}>
-                  <div className="admin-form-section">
-                    <div className="admin-form-section-title">Identity</div>
-                    <Field label="ID (slug) *">
-                      <input
-                        className="admin-input"
-                        placeholder="e.g. blacktea"
-                        value={categoryForm.id}
-                        onChange={(e) =>
-                          setCategoryForm({ ...categoryForm, id: e.target.value })
-                        }
-                        required
-                        disabled={!!editingCategory}
-                      />
-                    </Field>
-                    <p className="admin-hint">
-                      Drag rows or use the ▲▼ arrows in the list below to change
-                      the order categories appear on the menu.
-                    </p>
-                  </div>
-
-                  <div className="admin-form-section">
-                    <div className="admin-form-section-title">Time availability</div>
-                    <label className="admin-checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={categoryForm.hours_enabled}
-                        onChange={(e) =>
-                          setCategoryForm({
-                            ...categoryForm,
-                            hours_enabled: e.target.checked,
-                          })
-                        }
-                      />
-                      Only show this category during certain hours
-                    </label>
-                    {categoryForm.hours_enabled && (
-                      <>
-                        <div className="admin-field-row admin-field-row-2">
-                          <Field label="Available from">
-                            <input
-                              className="admin-input"
-                              type="time"
-                              value={categoryForm.available_from}
-                              onChange={(e) =>
-                                setCategoryForm({
-                                  ...categoryForm,
-                                  available_from: e.target.value,
-                                })
-                              }
-                            />
-                          </Field>
-                          <Field label="Available until">
-                            <input
-                              className="admin-input"
-                              type="time"
-                              value={categoryForm.available_until}
-                              onChange={(e) =>
-                                setCategoryForm({
-                                  ...categoryForm,
-                                  available_until: e.target.value,
-                                })
-                              }
-                            />
-                          </Field>
-                        </div>
-                        <p className="admin-hint">
-                          The category is hidden from the customer menu outside
-                          this window. Leave a field blank for an open-ended
-                          start or end.
-                        </p>
-                      </>
-                    )}
-                  </div>
-
-                  <div className="admin-form-section">
-                    <div className="admin-form-section-title">Icon image</div>
-                    <Field label="Image URL">
-                      <input
-                        className="admin-input"
-                        type="url"
-                        placeholder="https://... or upload below"
-                        value={categoryForm.image_url}
-                        onChange={(e) =>
-                          setCategoryForm({
-                            ...categoryForm,
-                            image_url: e.target.value,
-                          })
-                        }
-                      />
-                    </Field>
-                    <div className="admin-upload-zone">
-                      <label className="admin-upload-btn">
-                        {imageUploading ? "Uploading…" : "Upload image"}
-                        <input
-                          type="file"
-                          accept="image/jpeg,image/png,image/webp,image/gif"
-                          onChange={handleCategoryImageSelect}
-                          disabled={imageUploading}
-                        />
-                      </label>
-                      {categoryForm.image_url && (
-                        <img
-                          className="admin-preview-img"
-                          src={categoryForm.image_url}
-                          alt="Preview"
-                        />
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="admin-form-section">
-                    <div className="admin-form-section-title">Labels</div>
-                    <div className="admin-field-row admin-field-row-3">
-                      <Field label="English *">
-                        <div className="admin-field-trans">
-                          <input
-                            className="admin-input"
-                            value={categoryForm.label_en}
-                            onChange={(e) =>
-                              setCategoryForm({
-                                ...categoryForm,
-                                label_en: e.target.value,
-                              })
-                            }
-                            required
-                          />
-                          {transBtn(categoryForm, setCategoryForm, "label", "en")}
-                        </div>
-                      </Field>
-                      <Field label="Arabic">
-                        <div className="admin-field-trans">
-                          <input
-                            className="admin-input"
-                            dir="rtl"
-                            value={categoryForm.label_ar}
-                            onChange={(e) =>
-                              setCategoryForm({
-                                ...categoryForm,
-                                label_ar: e.target.value,
-                              })
-                            }
-                          />
-                          {transBtn(categoryForm, setCategoryForm, "label", "ar")}
-                        </div>
-                      </Field>
-                      <Field label="Kurdish">
-                        <div className="admin-field-trans">
-                          <input
-                            className="admin-input"
-                            dir="rtl"
-                            value={categoryForm.label_ku}
-                            onChange={(e) =>
-                              setCategoryForm({
-                                ...categoryForm,
-                                label_ku: e.target.value,
-                              })
-                            }
-                          />
-                          {transBtn(categoryForm, setCategoryForm, "label", "ku")}
-                        </div>
-                      </Field>
-                    </div>
-                  </div>
-
-                  <div className="admin-form-actions">
-                    <button
-                      type="submit"
-                      className="admin-btn admin-btn-primary"
-                      disabled={loading}
-                    >
-                      {editingCategory ? "Save changes" : "Add category"}
-                    </button>
-                  </div>
-                </form>
-              </div>
-            </div>
-
             {catDirty && (
               <OrderBar
                 onUndo={undoCategories}
@@ -1558,13 +1220,20 @@ export default function AdminPanel() {
               <div className="admin-card-header">
                 <div>
                   <h2>All categories</h2>
-                  <p>{categories.length} categories configured</p>
+                  <p>Drag rows or use ▲▼ to change their order on the menu</p>
                 </div>
+                <button
+                  type="button"
+                  className="admin-btn admin-btn-primary admin-add-btn"
+                  onClick={handleAddCategory}
+                >
+                  + Add category
+                </button>
               </div>
               {categories.length === 0 ? (
                 <div className="admin-empty">
                   <div className="admin-empty-icon">📂</div>
-                  <p>No categories yet. Create one above to get started.</p>
+                  <p>No categories yet. Use “+ Add category” to get started.</p>
                 </div>
               ) : (
                 <div className="admin-sort-groups">
@@ -1578,6 +1247,10 @@ export default function AdminPanel() {
                         id={cat.id}
                         index={idx}
                         count={categories.length}
+                        highlighted={
+                          flashRow === `category-${cat.id}` ||
+                          editingCategory?.id === cat.id
+                        }
                         onMoveUp={() => moveCategory(idx, -1)}
                         onMoveDown={() => moveCategory(idx, 1)}
                       >
@@ -1759,6 +1432,487 @@ export default function AdminPanel() {
           </div>
         )}
       </main>
+      {editor === "item" && (
+        <AdminEditor
+          title={editingItem ? editingItem.name_en : "Add menu item"}
+          subtitle={editingItem ? "Edit menu item" : "Fill in the details for a new item."}
+          formId="item-form"
+          submitLabel={
+            saving
+              ? "Saving…"
+              : itemImageUploading
+                ? "Waiting for photo…"
+                : editingItem
+                  ? "Save changes"
+                  : "Add item"
+          }
+          submitDisabled={loading || saving || itemImageUploading}
+          onClose={requestCloseEditor}
+          alerts={alerts}
+        >
+          <form id="item-form" className="admin-form-grid" onSubmit={handleSubmitItem}>
+            <div className="admin-form-section">
+              <div className="admin-form-section-title">Basic info</div>
+              <Field label="Category">
+                <select
+                  className="admin-select"
+                  value={itemForm.category_id}
+                  onChange={(e) =>
+                    setItemForm({ ...itemForm, category_id: e.target.value })
+                  }
+                  required
+                >
+                  <option value="">Select category</option>
+                  {categories.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label_en}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <div className="admin-field-row admin-field-row-3">
+                <Field label="Name (English) *">
+                  <div className="admin-field-trans">
+                    <input
+                      className="admin-input"
+                      value={itemForm.name_en}
+                      onChange={(e) =>
+                        setItemForm({ ...itemForm, name_en: e.target.value })
+                      }
+                      required
+                    />
+                    {transBtn(itemForm, setItemForm, "name", "en")}
+                  </div>
+                </Field>
+                <Field label="Name (Arabic)">
+                  <div className="admin-field-trans">
+                    <input
+                      className="admin-input"
+                      dir="rtl"
+                      value={itemForm.name_ar}
+                      onChange={(e) =>
+                        setItemForm({ ...itemForm, name_ar: e.target.value })
+                      }
+                    />
+                    {transBtn(itemForm, setItemForm, "name", "ar")}
+                  </div>
+                </Field>
+                <Field label="Name (Kurdish)">
+                  <div className="admin-field-trans">
+                    <input
+                      className="admin-input"
+                      dir="rtl"
+                      value={itemForm.name_ku}
+                      onChange={(e) =>
+                        setItemForm({ ...itemForm, name_ku: e.target.value })
+                      }
+                    />
+                    {transBtn(itemForm, setItemForm, "name", "ku")}
+                  </div>
+                </Field>
+              </div>
+            </div>
+
+            <div className="admin-form-section">
+              <div className="admin-form-section-title">Ingredients</div>
+              <div className="admin-field-row admin-field-row-3">
+                <Field label="English">
+                  <div className="admin-field-trans admin-field-trans-ta">
+                    <textarea
+                      className="admin-textarea"
+                      value={itemForm.ing_en}
+                      onChange={(e) =>
+                        setItemForm({ ...itemForm, ing_en: e.target.value })
+                      }
+                      rows={2}
+                    />
+                    {transBtn(itemForm, setItemForm, "ing", "en")}
+                  </div>
+                </Field>
+                <Field label="Arabic">
+                  <div className="admin-field-trans admin-field-trans-ta">
+                    <textarea
+                      className="admin-textarea"
+                      dir="rtl"
+                      value={itemForm.ing_ar}
+                      onChange={(e) =>
+                        setItemForm({ ...itemForm, ing_ar: e.target.value })
+                      }
+                      rows={2}
+                    />
+                    {transBtn(itemForm, setItemForm, "ing", "ar")}
+                  </div>
+                </Field>
+                <Field label="Kurdish">
+                  <div className="admin-field-trans admin-field-trans-ta">
+                    <textarea
+                      className="admin-textarea"
+                      dir="rtl"
+                      value={itemForm.ing_ku}
+                      onChange={(e) =>
+                        setItemForm({ ...itemForm, ing_ku: e.target.value })
+                      }
+                      rows={2}
+                    />
+                    {transBtn(itemForm, setItemForm, "ing", "ku")}
+                  </div>
+                </Field>
+              </div>
+            </div>
+
+            <div className="admin-form-section">
+              <div className="admin-form-section-title">Pricing & media</div>
+              <div className="admin-field-row admin-field-row-price">
+                <Field label="Price (IQD) *">
+                  <input
+                    className="admin-input"
+                    type="text"
+                    inputMode="numeric"
+                    value={itemForm.price}
+                    onChange={(e) =>
+                      setItemForm({ ...itemForm, price: e.target.value.replace(/\D/g, "") })
+                    }
+                    required
+                  />
+                </Field>
+                <Field label="Photo URL">
+                  <input
+                    className="admin-input"
+                    type="url"
+                    placeholder="https://... or upload below"
+                    value={itemForm.photo_url}
+                    onChange={(e) =>
+                      setItemForm({ ...itemForm, photo_url: e.target.value })
+                    }
+                  />
+                </Field>
+                <div className="admin-upload-zone">
+                  <label className="admin-upload-btn">
+                    {itemImageUploading ? "Uploading…" : "Upload photo"}
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/gif"
+                      onChange={handleItemImageSelect}
+                      disabled={itemImageUploading}
+                    />
+                  </label>
+                  {itemForm.photo_url && (
+                    <img
+                      className="admin-preview-img"
+                      src={itemForm.photo_url}
+                      alt="Preview"
+                    />
+                  )}
+                </div>
+              </div>
+              <Field label="Tags">
+                <div className="admin-tag-chips">
+                  {TAG_OPTIONS.map((opt) => {
+                    const active = itemForm.tags.includes(opt.value);
+                    return (
+                      <button
+                        type="button"
+                        key={opt.value}
+                        className={`admin-tag-chip admin-tag-chip-${opt.value}${active ? " active" : ""}`}
+                        aria-pressed={active}
+                        onClick={() =>
+                          setItemForm((f) => ({
+                            ...f,
+                            tags: active
+                              ? f.tags.filter((t) => t !== opt.value)
+                              : [...f.tags, opt.value],
+                          }))
+                        }
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </Field>
+              <div className="admin-addons-section">
+                <div className="admin-form-section-title" style={{ marginBottom: 8 }}>Add-ons (single choice)</div>
+                {itemForm.addons.length > 0 && (
+                  <div className="admin-addons-list">
+                    {itemForm.addons.map((addon, idx) => (
+                      <div key={idx} className="admin-addon-row">
+                        <span className="admin-addon-label">{addon.name_en}</span>
+                        {addon.price > 0 && <span className="admin-addon-price">+{Number(addon.price).toLocaleString()} IQD</span>}
+                        <button
+                          type="button"
+                          className="admin-btn admin-btn-danger admin-btn-sm"
+                          onClick={() =>
+                            setItemForm((f) => ({ ...f, addons: f.addons.filter((_, i) => i !== idx) }))
+                          }
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="admin-addon-draft">
+                  <div className="admin-field-row admin-field-row-2">
+                    <Field label="Name (EN)">
+                      <input
+                        className="admin-input"
+                        placeholder="e.g. Large"
+                        value={addonDraft.name_en}
+                        onChange={(e) => setAddonDraft((d) => ({ ...d, name_en: e.target.value }))}
+                      />
+                    </Field>
+                    <Field label="Price (IQD)">
+                      <input
+                        className="admin-input"
+                        type="text"
+                        inputMode="numeric"
+                        placeholder="0"
+                        value={addonDraft.price}
+                        onChange={(e) => setAddonDraft((d) => ({ ...d, price: e.target.value.replace(/\D/g, "") }))}
+                      />
+                    </Field>
+                  </div>
+                  <div className="admin-field-row admin-field-row-2">
+                    <Field label="Name (AR)">
+                      <input
+                        className="admin-input"
+                        placeholder="اسم"
+                        value={addonDraft.name_ar}
+                        onChange={(e) => setAddonDraft((d) => ({ ...d, name_ar: e.target.value }))}
+                      />
+                    </Field>
+                    <Field label="Name (KU)">
+                      <input
+                        className="admin-input"
+                        placeholder="ناو"
+                        value={addonDraft.name_ku}
+                        onChange={(e) => setAddonDraft((d) => ({ ...d, name_ku: e.target.value }))}
+                      />
+                    </Field>
+                  </div>
+                  <button
+                    type="button"
+                    className="admin-btn admin-btn-secondary admin-btn-sm"
+                    onClick={() => {
+                      if (!addonDraft.name_en.trim()) return;
+                      const newAddon = {
+                        id: addonDraft.name_en.trim().toLowerCase().replace(/\s+/g, "-"),
+                        name_en: addonDraft.name_en.trim(),
+                        name_ar: addonDraft.name_ar.trim(),
+                        name_ku: addonDraft.name_ku.trim(),
+                        price: parseInt(addonDraft.price, 10) || 0,
+                      };
+                      setItemForm((f) => ({ ...f, addons: [...f.addons, newAddon] }));
+                      setAddonDraft(EMPTY_ADDON);
+                    }}
+                  >
+                    + Add option
+                  </button>
+                </div>
+              </div>
+              <label className="admin-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={itemForm.is_available}
+                  onChange={(e) =>
+                    setItemForm({
+                      ...itemForm,
+                      is_available: e.target.checked,
+                    })
+                  }
+                />
+                Visible to customers
+              </label>
+            </div>
+          </form>
+        </AdminEditor>
+      )}
+
+      {editor === "category" && (
+        <AdminEditor
+          title={editingCategory ? editingCategory.label_en : "Add category"}
+          subtitle={editingCategory ? "Edit category" : "Categories appear in the navigation bar on the customer menu."}
+          formId="category-form"
+          submitLabel={
+            saving
+              ? "Saving…"
+              : imageUploading
+                ? "Waiting for photo…"
+                : editingCategory
+                  ? "Save changes"
+                  : "Add category"
+          }
+          submitDisabled={loading || saving || imageUploading}
+          onClose={requestCloseEditor}
+          alerts={alerts}
+        >
+          <form id="category-form" className="admin-form-grid" onSubmit={handleSubmitCategory}>
+            <div className="admin-form-section">
+              <div className="admin-form-section-title">Identity</div>
+              <Field label="ID (slug) *">
+                <input
+                  className="admin-input"
+                  placeholder="e.g. blacktea"
+                  value={categoryForm.id}
+                  onChange={(e) =>
+                    setCategoryForm({ ...categoryForm, id: e.target.value })
+                  }
+                  required
+                  disabled={!!editingCategory}
+                />
+              </Field>
+            </div>
+
+            <div className="admin-form-section">
+              <div className="admin-form-section-title">Time availability</div>
+              <label className="admin-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={categoryForm.hours_enabled}
+                  onChange={(e) =>
+                    setCategoryForm({
+                      ...categoryForm,
+                      hours_enabled: e.target.checked,
+                    })
+                  }
+                />
+                Only show this category during certain hours
+              </label>
+              {categoryForm.hours_enabled && (
+                <>
+                  <div className="admin-field-row admin-field-row-2">
+                    <Field label="Available from">
+                      <input
+                        className="admin-input"
+                        type="time"
+                        value={categoryForm.available_from}
+                        onChange={(e) =>
+                          setCategoryForm({
+                            ...categoryForm,
+                            available_from: e.target.value,
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field label="Available until">
+                      <input
+                        className="admin-input"
+                        type="time"
+                        value={categoryForm.available_until}
+                        onChange={(e) =>
+                          setCategoryForm({
+                            ...categoryForm,
+                            available_until: e.target.value,
+                          })
+                        }
+                      />
+                    </Field>
+                  </div>
+                  <p className="admin-hint">
+                    The category is hidden from the customer menu outside
+                    this window. Hours can run past midnight, e.g. 18:00
+                    until 02:00. Leave a field blank for an open-ended
+                    start or end.
+                  </p>
+                </>
+              )}
+            </div>
+
+            <div className="admin-form-section">
+              <div className="admin-form-section-title">Icon image</div>
+              <Field label="Image URL">
+                <input
+                  className="admin-input"
+                  type="url"
+                  placeholder="https://... or upload below"
+                  value={categoryForm.image_url}
+                  onChange={(e) =>
+                    setCategoryForm({
+                      ...categoryForm,
+                      image_url: e.target.value,
+                    })
+                  }
+                />
+              </Field>
+              <div className="admin-upload-zone">
+                <label className="admin-upload-btn">
+                  {imageUploading ? "Uploading…" : "Upload image"}
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    onChange={handleCategoryImageSelect}
+                    disabled={imageUploading}
+                  />
+                </label>
+                {categoryForm.image_url && (
+                  <img
+                    className="admin-preview-img"
+                    src={categoryForm.image_url}
+                    alt="Preview"
+                  />
+                )}
+              </div>
+            </div>
+
+            <div className="admin-form-section">
+              <div className="admin-form-section-title">Labels</div>
+              <div className="admin-field-row admin-field-row-3">
+                <Field label="English *">
+                  <div className="admin-field-trans">
+                    <input
+                      className="admin-input"
+                      value={categoryForm.label_en}
+                      onChange={(e) =>
+                        setCategoryForm({
+                          ...categoryForm,
+                          label_en: e.target.value,
+                        })
+                      }
+                      required
+                    />
+                    {transBtn(categoryForm, setCategoryForm, "label", "en")}
+                  </div>
+                </Field>
+                <Field label="Arabic">
+                  <div className="admin-field-trans">
+                    <input
+                      className="admin-input"
+                      dir="rtl"
+                      value={categoryForm.label_ar}
+                      onChange={(e) =>
+                        setCategoryForm({
+                          ...categoryForm,
+                          label_ar: e.target.value,
+                        })
+                      }
+                    />
+                    {transBtn(categoryForm, setCategoryForm, "label", "ar")}
+                  </div>
+                </Field>
+                <Field label="Kurdish">
+                  <div className="admin-field-trans">
+                    <input
+                      className="admin-input"
+                      dir="rtl"
+                      value={categoryForm.label_ku}
+                      onChange={(e) =>
+                        setCategoryForm({
+                          ...categoryForm,
+                          label_ku: e.target.value,
+                        })
+                      }
+                    />
+                    {transBtn(categoryForm, setCategoryForm, "label", "ku")}
+                  </div>
+                </Field>
+              </div>
+            </div>
+          </form>
+        </AdminEditor>
+      )}
+
+      {/* Fixed to the screen so results are visible wherever the page is scrolled. */}
+      {!editor && <div className="admin-toasts">{alerts}</div>}
     </div>
 
     {/* Print-only area: rendered for whatever is queued, shown only when printing. */}
